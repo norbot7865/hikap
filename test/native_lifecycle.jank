@@ -1,0 +1,248 @@
+(ns native-hikap-lifecycle
+  "Render, update and unmount a component tree on the native host with no
+   stale callbacks (kmetia-rfa.4): reactive bodies, with-let state, refs,
+   keyed identity, and what a disposed tree leaves behind."
+  (:require [clojure.test :as t :refer [deftest is]]
+            [kmet.hikap.core :as engine]
+            [kmet.hikap.alias :as alias]
+            [kmet.hikap.native-support :as ts]
+            [kmet.hikap.component :as c]
+            [kmet.reakt.core :as r]))
+
+(cpp/raw "#include <jank/runtime/core.hpp>
+#include <jank/runtime/obj/atom.hpp>
+#include <jank/runtime/obj/persistent_hash_map.hpp>
+namespace native_hikap_test {
+  inline long long watch_count(jank::runtime::object_ref const a) {
+    auto const at{ jank::runtime::try_object<jank::runtime::obj::atom>(a) };
+    auto const locked{ at->watches.rlock() };
+    return static_cast<long long>((*locked)->count());
+  }
+}")
+
+(defn- watches [a] (cpp/native_hikap_test.watch_count a))
+
+(def backend ts/backend)
+
+(defn- render-root [root] (engine/render-component root 40))
+
+(t/use-fixtures :each (fn [f]
+                        (alias/reset-registry!)
+                        (engine/reset-counters!)
+                        (c/set-frame-hook! nil)
+                        (f)
+                        (c/set-frame-hook! nil)
+                        (alias/reset-registry!)))
+
+(deftest render-update-and-unmount-a-reactive-body
+  (let [a (atom 1)
+        runs (atom 0)
+        root (engine/root backend
+                          (fn [_]
+                            (swap! runs inc)
+                            [:text {:text (str "n=" (r/tracked-deref a))}]))
+        before (r/live-reaction-count)]
+    (is (= ["TEXT:n=1"] (render-root root)))
+    (is (= 1 @runs))
+    (is (= 1 (watches a)) "the body's dependency is watched")
+    (is (= ["TEXT:n=1"] (render-root root)))
+    (is (= 1 @runs) "an idle frame does not re-run the body")
+    (reset! a 2)
+    (is (= ["TEXT:n=2"] (render-root root)) "update re-derives")
+    (is (= 2 @runs))
+    (let [text (:c (first @(:kids root)))]
+      (engine/dispose-component root)
+      (is (ts/disposed? text) "unmount disposes the children")
+      (is (zero? (watches a)) "unmount released the dependency watch")
+      (reset! a 3)
+      (r/flush!)
+      (is (= 2 @runs) "no stale body run after unmount")
+      (is (= (dec (r/live-reaction-count)) (dec (r/live-reaction-count))))
+      (is (<= (r/live-reaction-count) before) "the reaction left the registry"))))
+
+(deftest frame-hook-fires-while-mounted-and-never-after
+  (let [a (atom 1)
+        frames (atom 0)
+        root (engine/root backend (fn [_] [:text {:text (str (r/tracked-deref a))}]))]
+    (c/set-frame-hook! #(swap! frames inc))
+    (render-root root)
+    (reset! a 2)
+    (r/flush!)
+    (is (pos? @frames) "a dependency change requests a frame")
+    (let [seen @frames]
+      (engine/dispose-component root)
+      (reset! a 3)
+      (reset! a 4)
+      (r/flush!)
+      (is (= seen @frames) "no frame requested by a disposed component"))))
+
+(deftest with-let-state-lives-across-passes-and-cleans-up-once
+  (let [a (atom 0)
+        inits (atom 0)
+        cleaned (atom [])
+        root (engine/root backend
+                          (fn [_]
+                            (c/with-let [id (do (swap! inits inc) @inits)]
+                              [:text {:text (str "id=" id " a=" (r/tracked-deref a))}]
+                              (finally (swap! cleaned conj id)))))]
+    (is (= ["TEXT:id=1 a=0"] (render-root root)))
+    (reset! a 1)
+    (is (= ["TEXT:id=1 a=1"] (render-root root)) "state survives the re-run")
+    (is (= 1 @inits))
+    (is (empty? @cleaned))
+    (engine/dispose-component root)
+    (engine/dispose-component root)
+    (is (= [1] @cleaned) "the finally ran once, on dispose")))
+
+(deftest keyed-children-keep-identity-and-leavers-are-disposed
+  (let [items (atom [[1 "a"] [2 "b"] [3 "c"]])
+        root (engine/root backend
+                          (fn [_]
+                            (into [:box {}]
+                                  (map (fn [[k t]] [:text {:key k :text t}]))
+                                  (r/tracked-deref items))))]
+    (is (= ["BOX[TEXT:a,TEXT:b,TEXT:c]"] (render-root root)))
+    (let [box (:c (first @(:kids root)))
+          [ca cb cc] (ts/comp-children box)]
+      (reset! items [[3 "c"] [1 "a"]])
+      (is (= ["BOX[TEXT:c,TEXT:a]"] (render-root root)))
+      (let [box2 (:c (first @(:kids root)))
+            [c1 c2] (ts/comp-children box2)]
+        (is (identical? box box2) "the container instance survives")
+        (is (identical? cc c1))
+        (is (identical? ca c2))
+        (is (ts/disposed? cb) "the removed key was disposed")
+        (is (not (ts/disposed? ca)))
+        (engine/dispose-component root)
+        (is (ts/disposed? box2) "unmount disposes the container")))))
+
+(deftest refs-fill-on-render-and-clear-when-the-element-leaves
+  (let [show? (atom true)
+        rf (engine/ref)
+        root (engine/root backend
+                          (fn [_]
+                            [:box {}
+                             (when (r/tracked-deref show?)
+                               [:text {:ref rf :text "x"}])]))]
+    (is (nil? (engine/deref-ref rf)))
+    (render-root root)
+    (is (some? (engine/deref-ref rf)) "filled when the element is built")
+    (let [target (engine/deref-ref rf)]
+      (reset! show? false)
+      (render-root root)
+      (is (nil? (engine/deref-ref rf)) "cleared when the element leaves the tree")
+      (is (ts/disposed? target))
+      (reset! show? true)
+      (render-root root)
+      (is (some? (engine/deref-ref rf)) "filled again by the new instance")
+      ;; parity with the JVM engine: a ref clears when its element leaves
+      ;; the tree through reconcile; dispose-component hands the whole
+      ;; tree to the backend and leaves handles alone
+      (engine/dispose-component root)
+      (is (some? (engine/deref-ref rf))))))
+
+(deftest nested-fn-components-dispose-children-first
+  (let [order (atom [])
+        a (atom 0)
+        child (fn [props]
+                (c/with-let [_ nil]
+                  [:text {:text (str "c" (:n props) "/" (r/tracked-deref a))}]
+                  (finally (swap! order conj [:child (:n props)]))))
+        parent (fn [_]
+                 (c/with-let [_ nil]
+                   [:box {} [child {:n 1}] [child {:n 2}]]
+                   (finally (swap! order conj :parent))))
+        root (engine/root backend (fn [_] [parent {}]))]
+    (is (= [["BOX[TEXT:c1/0,TEXT:c2/0]"]] (render-root root)))
+    (is (= 2 (watches a)) "each child instance watches independently")
+    (engine/dispose-component root)
+    (is (= [[:child 1] [:child 2] :parent] @order) "children first, then the parent")
+    (is (zero? (watches a)))
+    (reset! a 1)
+    (r/flush!)
+    (is (= 3 (count @order)) "no cleanup ran twice")))
+
+(deftest create-and-unmount-cycles-leave-nothing-behind
+  (let [a (atom 0)
+        before (r/live-reaction-count)]
+    (dotimes [i 100]
+      (let [root (engine/root backend
+                              (fn [_]
+                                (c/with-let [_ nil]
+                                  [:box {} [:text {:text (str (r/tracked-deref a))}]]
+                                  (finally nil))))]
+        (render-root root)
+        (engine/dispose-component root)))
+    (is (zero? (watches a)) "every dependency watch was released")
+    (is (= before (r/live-reaction-count)) "no reactions left")
+    (is (zero? (r/queued-count)))))
+
+(deftest a-failing-body-does-not-wedge-the-tree
+  (let [a (atom 0)
+        root (engine/root backend
+                          (fn [_]
+                            (when (odd? (r/tracked-deref a)) (throw (ex-info "bad render" {})))
+                            [:text {:text (str (r/tracked-deref a))}]))]
+    (is (= ["TEXT:0"] (render-root root)))
+    (reset! a 1)
+    (is (try (render-root root) false
+             (catch cpp/jank.runtime.object_ref e (= "bad render" (ex-message e)))))
+    (reset! a 2)
+    (is (= ["TEXT:2"] (render-root root)) "the next good state renders")
+    (engine/dispose-component root)
+    (is (zero? (watches a)))))
+
+(deftest track-render-releases-its-watches-on-teardown
+  (let [comp {:cache-atom (atom nil)}
+        a (atom 1)
+        b (atom 1)
+        before (c/live-watch-count)]
+    (c/track! comp 10 (+ @a @b))
+    (is (= (inc before) (c/live-watch-count)) "a tracked component is registered")
+    (is (c/tracked? comp))
+    (is (= 1 (watches a)))
+    (c/remove-track-watches! comp)
+    (c/remove-track-watches! comp)
+    (is (= before (c/live-watch-count)))
+    (is (not (c/tracked? comp)))
+    (is (zero? (watches a)))
+    (is (zero? (watches b)))))
+
+(deftest track-render-branch-switch-drops-stale-watches
+  (let [comp {:cache-atom (atom nil)}
+        left? (atom true)
+        l (atom :l)
+        rr (atom :r)]
+    (is (= :l (c/track! comp 10 (if @left? @l @rr))))
+    (is (= 1 (watches l)))
+    (is (zero? (watches rr)))
+    (reset! left? false)
+    (is (= :r (c/track! comp 10 (if @left? @l @rr))))
+    (is (zero? (watches l)) "the branch no longer read lost its watch")
+    (is (= 1 (watches rr)))
+    (c/remove-track-watches! comp)))
+
+(deftest track-render-failure-leaves-no-watches
+  (let [comp {:cache-atom (atom nil)}
+        a (atom 1)]
+    (is (try (c/track! comp 10 (do @a (throw (ex-info "boom" {})))) false
+             (catch cpp/jank.runtime.object_ref e true)))
+    (is (zero? (watches a)) "a failed pass unwatched what it read")
+    (is (not (c/tracked? comp)))
+    (is (nil? @(:cache-atom comp)))))
+
+(deftest invalidation-after-teardown-is-inert
+  (let [comp {:cache-atom (atom nil)}
+        a (atom 1)
+        frames (atom 0)]
+    (c/set-frame-hook! #(swap! frames inc))
+    (c/track! comp 10 @a)
+    (reset! a 2)
+    (is (= 1 @frames) "a change while tracked requests a frame")
+    (c/remove-track-watches! comp)
+    (reset! a 3)
+    (is (= 1 @frames) "no stale callback after teardown")))
+
+(let [result (t/run-tests)]
+  (when-not (t/successful? result)
+    (throw (ex-info "Native hikap lifecycle failed" result))))

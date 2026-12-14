@@ -1,0 +1,74 @@
+(ns kmet.hikap.native-support
+  "Minimal fake backend for exercising kmet.hikap.core natively without a
+   toolkit. Mirrors test_support.clj; FakeComp is a map handle tagged
+   :fake/comp (jank has no records)."
+  (:require [clojure.string :as str]
+            [kmet.hikap.core :as engine]))
+
+(defn fake-comp? [x] (and (map? x) (true? (:fake/comp x))))
+
+(defn make-comp
+  [kind props]
+  {:fake/comp true :kind kind :props (or props {})
+   :children-atom (atom []) :disposed-atom (atom false)})
+
+(defn comp-props
+  [c]
+  (if (and (map? c) (some? (:dsl/meta c)))
+    (or (:props @(:dsl/meta c)) (:props c))
+    (:props c)))
+
+(defn comp-children
+  [c]
+  (if (fake-comp? c) @(:children-atom c) []))
+
+(declare render-any backend)
+
+(defn comp-render
+  [c ctx]
+  (case (:kind c)
+    :text (str "TEXT:" (or (:text (comp-props c)) ""))
+    ;; a fn-component child renders through the engine (the JVM fake does
+    ;; not, so nested ComponentFn there prints COMP:nil)
+    :box (str "BOX[" (str/join "," (map #(let [r (render-any % ctx)]
+                                           (if (sequential? r) (str/join "," r) r))
+                                        (comp-children c))) "]")
+    (str "COMP:" (pr-str (:kind c)))))
+
+(defn disposed? [c] (boolean @(:disposed-atom c)))
+
+(defn render-any [c ctx]
+  (if (engine/component-fn? c)
+    (engine/render-component c ctx)
+    (comp-render c ctx)))
+
+(defn make-backend
+  ([] (make-backend {}))
+  ([extra-tags]
+   (let [tags (merge {:text {:ctor (fn [props] (make-comp :text props))
+                             :primary :text}
+                      :box {:ctor (fn [props] (make-comp :box props))
+                            :lens {:get (fn [c] (or (comp-children c) []))
+                                   :put (fn [c kept] (reset! (:children-atom c) (vec (map :c kept))))}
+                            :apply (fn [_c _prev _props] true)}}
+                     extra-tags)]
+     {:name :fake
+      :tags tags
+      :text-leaf (fn [text props] (make-comp :text (assoc (or props {}) :text text)))
+      :component? fake-comp?
+      :entry-component nil
+      :dispose! (fn [c]
+                  ;; as a real backend does: fn wrappers release through the
+                  ;; engine (reaction, store, children); containers dispose
+                  ;; their children; leaves just flag
+                  (cond (engine/component-fn? c) (engine/dispose-component c)
+                        (fake-comp? c) (do (doseq [k (comp-children c)]
+                                             ((:dispose! backend) k))
+                                           (reset! (:disposed-atom c) true))))
+      :render (fn [c ctx] (render-any c ctx))
+      :render-all (fn [cs ctx] (mapv #(render-any % ctx) cs))
+      :render-items (fn [items ctx] (mapv #(render-any (:c %) ctx) items))
+      :bind-context (fn [_comp _ctx thunk] (thunk))
+      :did-you-mean nil})))
+
+(def backend (make-backend {}))

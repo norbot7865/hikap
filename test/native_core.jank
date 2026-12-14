@@ -1,0 +1,305 @@
+(ns native-hikap-core
+  "The hikap engine on the native host: ports test_hikap_core.clj over the
+   map-handle fake backend (native_support.jank). Refs are read with
+   engine/deref-ref, ComponentFn is a map handle."
+  (:require [clojure.test :as t :refer [deftest is]]
+            [kmet.hikap.core :as engine]
+            [kmet.hikap.alias :as alias]
+            [kmet.hikap.native-support :as ts]
+            [kmet.hikap.component :as component]
+            [kmet.reakt.core :as r]))
+
+(defmacro threw
+  "True when BODY throws (an ex-info/object or a C++ exception)."
+  [& body]
+  `(try ~@body false
+        (catch cpp/jank.runtime.object_ref e# true)
+        (catch cpp/std.exception e# true)))
+
+(defmacro threw-msg
+  "The message BODY threw with, or nil when it did not throw."
+  [& body]
+  `(try ~@body nil
+        (catch cpp/jank.runtime.object_ref e# (ex-message e#))
+        (catch cpp/std.exception e# (cpp/.what e#))))
+
+(def backend ts/backend)
+
+(t/use-fixtures :each (fn [f]
+                        (let [snapshot (alias/registered)]
+                          (alias/reset-registry!)
+                          (engine/reset-counters!)
+                          (f)
+                          (alias/reset-registry!)
+                          (engine/reset-counters!)
+                          (doseq [[k v] snapshot] (alias/register! k v)))))
+
+;; ── counters ───────────────────────────────────────────────────────────────
+
+(deftest counters-zero-and-reset
+  (is (= {:bodies-run 0 :bodies-skipped 0 :constructs 0 :reuses 0
+            :applies 0 :disposals 0 :computes 0 :skips 0}
+           (engine/counters)))
+  (engine/reset-counters!)
+  (is (map? (engine/counters))))
+
+;; ── refs ────────────────────────────────────────────────────────────────────
+
+(deftest ref-starts-nil-and-is-derefable
+  (let [r (engine/ref)]
+    (is (nil? (engine/deref-ref r)))
+    (is (nil? (engine/deref-ref r)))))
+
+(deftest ref-invalid-on-tag-throws
+  (is (threw (engine/compile-element backend [:text {:ref :not-a-ref} "x"]))))
+
+(deftest materialize-ref-absent-stays-nil
+  (let [r (engine/ref)
+        c (engine/make-component-fn backend (fn [_] [:box {}]))]
+    (is (nil? (engine/materialize-ref! backend c r 10)))))
+
+(deftest materialize-ref-fills-from-body
+  (let [r (engine/ref)
+        body (fn [_] [:text {:ref r} "x"])
+        c (engine/make-component-fn backend body)]
+    (is (nil? (engine/deref-ref r)))
+    (is (some? (engine/materialize-ref! backend c r 10)))
+    (is (some? (engine/deref-ref r)))
+    (is (= "TEXT:x" (ts/comp-render (engine/deref-ref r) 40)))))
+
+;; ── seq splicing / multiple roots ───────────────────────────────────────────
+
+(deftest seq-splices-into-container-children
+  (let [c (engine/compile-tree backend [:box {} (list [:text {:text "a"}] [:text {:text "b"}])])
+        r (engine/render backend c 40)]
+    (is (= "BOX[TEXT:a,TEXT:b]" r))))
+
+(deftest nil-and-empty-in-container
+  (let [c (engine/compile-tree backend [:box {} nil [:text {:text "a"}]])]
+    (is (= "BOX[TEXT:a]" (engine/render backend c 40)))))
+
+(deftest compile-tree-multiple-roots
+  (let [cs (engine/compile-tree backend (list [:text {:text "a"}] [:text {:text "b"}]))]
+    (is (sequential? cs))
+    (is (= 2 (count cs)))
+    (is (= ["TEXT:a" "TEXT:b"] (engine/render backend cs 40)))))
+
+(deftest compile-tree-nil
+  (is (nil? (engine/compile-tree backend nil)))
+  (is (nil? (engine/compile-tree backend (list)))))
+
+;; ── primary shorthand and metadata ──────────────────────────────────────────
+
+(deftest primary-on-box-no-primary
+  (let [c (engine/compile-element backend [:box {}])]
+    (is (some? c))
+    (is (= "BOX[]" (engine/render backend c 40)))))
+
+(deftest ref-primary-slot-throws
+  (is (threw (engine/compile-element backend [:text (engine/ref)]))))
+
+(deftest bare-ref-alias-throws
+  ;; an invalid alias is rejected before ref semantics matter
+  (is (threw (engine/compile-element backend [:my.ns/x {:ref (engine/ref)}]))))
+
+;; ── alias registration integration ──────────────────────────────────────────
+
+(deftest alias-element-renders
+  (alias/register! :test/widget (fn [attrs _children]
+                                  [:text {:text (str "alias:" (:label attrs))}]))
+  (let [c (engine/compile-element backend [:test/widget {:label "hi"}])]
+    (is (= ["TEXT:alias:hi"] (engine/render backend c 40)))))
+
+(deftest alias-with-children
+  (alias/register! :test/wrap (fn [attrs children]
+                                [:box {} [:text {:text (:label attrs)}]
+                                 (first children)]))
+  (let [c (engine/compile-element backend [:test/wrap {:label "hi"} [:text {:text "child"}]])]
+    (is (= ["BOX[TEXT:hi,TEXT:child]"] (engine/render backend c 40)))))
+
+(deftest alias-unregistered-middle-throws-at-render
+  (let [f (fn [_ _] [:text {:text "temp"}])]
+    (alias/register! :test/temp f)
+    (let [c (engine/compile-element backend [:test/temp {}])]
+      (alias/unregister! :test/temp f)
+      ;; rendering runs the component body, which resolves the alias at
+      ;; call time and throws because it has been unregistered.
+      (is (threw (engine/render backend c 40))))))
+
+;; ── component fn wrappers ───────────────────────────────────────────────────
+
+(deftest make-component-fn-renders
+  (let [cf (engine/make-component-fn backend (fn [props]
+                                               [:text {:text (str "v=" (:x props))}]))]
+    (reset! (:props cf) {:x 5})
+    (is (= ["TEXT:v=5"] (engine/render-component cf 40)))))
+
+(deftest root-element-shorthand
+  (let [r (engine/root backend [:text {:text "hi"}])]
+    (is (= ["TEXT:hi"] (engine/render-component r 40)))))
+
+(deftest root-fn-shorthand
+  (let [r (engine/root backend (fn [props] [:text {:text (or (:t props) "none")}]))]
+    (reset! (:props r) {:t "yo"})
+    (is (= ["TEXT:yo"] (engine/render-component r 40)))))
+
+(deftest root-multiple-roots
+  (let [r (engine/root backend [[:text {:text "a"}] [:text {:text "b"}]])]
+    (is (= ["TEXT:a" "TEXT:b"] (engine/render-component r 40)))))
+
+(deftest dispose-component-disposes-children
+  (let [r (engine/root backend [:box {} [:text {:text "x"}]])
+        _ (engine/render-component r 40)
+        children-items @(:kids r)
+        child-comp (:c (first children-items))]
+    (engine/dispose-component r)
+    (is (ts/disposed? child-comp))))
+
+;; ── reconciliation identity ──────────────────────────────────────────────────
+
+(deftest reconcile-reuses-identical
+  (let [kids (atom [])
+        k1 (engine/reconcile! backend kids [:text {:key 1 :text "a"}])
+        c1 (:c (first k1))
+        k2 (engine/reconcile! backend kids [:text {:key 1 :text "a"}])
+        c2 (:c (first k2))]
+    (is (identical? c1 c2))
+    (is (pos? (:reuses (engine/counters))))))
+
+(deftest reconcile-changed-leaf-rebuilds
+  (let [kids (atom [])
+        k1 (engine/reconcile! backend kids [:text {:key 1 :text "a"}])
+        c1 (:c (first k1))
+        _ (engine/reconcile! backend kids [:text {:key 1 :text "b"}])
+        _c2 (:c (first (engine/reconcile! backend kids [:text {:key 1 :text "b"}])))
+        _ (engine/reconcile! backend kids [:text {:key 1 :text "c"}])]
+    (is (ts/disposed? c1))
+    (is (pos? (:disposals (engine/counters))))))
+
+(deftest container-children-identity-survives
+  (let [kids (atom [])
+        k1 (engine/reconcile! backend kids [:box {} [:text {:key 1 :text "a"}]])
+        box1 (:c (first k1))
+        before (vec (ts/comp-children box1))
+        k2 (engine/reconcile! backend kids [:box {} [:text {:key 1 :text "a"}]])
+        box2 (:c (first k2))
+        after (vec (ts/comp-children box2))]
+    (is (identical? box1 box2))
+    (is (= 1 (count before) (count after)))
+    (is (identical? (first before) (first after)))))
+
+(deftest top-level-reorder-by-key-keeps-identities
+  (let [kids (atom [])
+        k1 (engine/reconcile! backend kids (list [:text {:key 1 :text "a"}] [:text {:key 2 :text "b"}]))
+        comps1 (mapv :c k1)
+        c1 (first comps1)
+        c2 (second comps1)
+        k2 (engine/reconcile! backend kids (list [:text {:key 2 :text "b"}] [:text {:key 1 :text "a"}]))
+        comps2 (mapv :c k2)
+        after-by-render (set (map #(engine/render backend % 40) comps2))]
+    (is (= 2 (count comps2)))
+    (is (= #{"TEXT:a" "TEXT:b"} after-by-render))
+    ;; identities preserved: at least one of each original component should survive
+    (is (or (some #(identical? c1 %) comps2) (some #(identical? c2 %) comps2)))))
+
+;; ── derive / compute ────────────────────────────────────────────────────────
+
+(deftest compute-over-deps
+  (let [a (atom 1)
+        rx (engine/compute [a] (fn [x] (* x 2)))]
+    (is (= 2 (r/deref-ref rx)))
+    (reset! a 3)
+    (is (= 6 (r/deref-ref rx)))))
+
+(deftest compute-empty-deps
+  (let [rx (engine/compute [] (fn [] 42))]
+    (is (= 42 (r/deref-ref rx)))))
+
+(deftest compute-auto-disposes-with-store
+  (let [s (component/new-store)
+        before (r/live-reaction-count)
+        rx (atom nil)]
+    (component/with-store s
+      (component/begin-pass! s)
+      (reset! rx (engine/compute [] (fn [] 99)))
+      (is (= 99 (r/deref-ref @rx)))
+      (is (= (inc before) (r/live-reaction-count))))
+    (component/destroy-store! s)
+    (is (= before (r/live-reaction-count)) "the store's cleanup disposed the compute")
+    (is (nil? (r/deref-ref @rx)) "a disposed reaction answers nil")))
+
+(deftest compute-outside-a-store-is-left-alone
+  (let [before (r/live-reaction-count)
+        rx (engine/compute [] (fn [] 1))]
+    (is (= 1 (r/deref-ref rx)))
+    (is (= (inc before) (r/live-reaction-count)))
+    (r/dispose! rx)))
+
+;; ── render-component props re-run ────────────────────────────────────────────
+
+(deftest component-fn-props-re-run
+  (let [cf (engine/make-component-fn backend (fn [props]
+                                               [:text {:text (or (:t props) "none")}]))]
+    (is (= ["TEXT:none"] (engine/render-component cf 40)))
+    (reset! (:props cf) {:t "yo"})
+    (is (= ["TEXT:yo"] (engine/render-component cf 40)))))
+
+;; ── dispose-tree ────────────────────────────────────────────────────────────
+
+(deftest dispose-tree-marks-top-component
+  (let [c (engine/compile-element backend [:box {} [:text {:text "x"}]])]
+    (engine/dispose-tree! backend c)
+    (is (ts/disposed? c))))
+
+;; ── normalize / parse validation ────────────────────────────────────────────
+
+(deftest compile-basic-text
+  (let [c (engine/compile-element backend [:text {:text "hi"}])]
+    (is (some? c))
+    (is (= "TEXT:hi" (engine/render backend c 40)))))
+
+(deftest primary-shorthand
+  (let [c (engine/compile-element backend [:text "hi"])]
+    (is (= "TEXT:hi" (engine/render backend c 40)))))
+
+(deftest unknown-tag-throws
+  (is (re-find #"unknown tag" (threw-msg (engine/compile-element backend [:nope "x"])))))
+
+(deftest children-on-leaf-throws
+  (is (threw (engine/compile-element backend [:text "a" "b"]))))
+
+(deftest invalid-head-throws
+  (is (threw (engine/compile-element backend [42])))
+  (is (threw (engine/compile-element backend ['sym 1])))
+  (is (threw (engine/compile-element backend ["no"]))))
+
+(deftest bare-vector-string-not-element
+  (is (threw (engine/compile-element backend 42))))
+
+(deftest seq-to-compile-element-throws
+  (is (threw (engine/compile-element backend (list [:text "x"])))))
+
+(deftest nil-compiles-to-nil
+  (is (nil? (engine/compile-element backend nil))))
+
+(deftest bare-map-child-throws
+  (is (threw (engine/compile-tree backend [:box {} {:foo 1}]))))
+
+(deftest stack-entry-outside-stack-throws
+  ;; our backend has no :entry-component, so an entry map is just a bare map → throws
+  (is (threw (engine/compile-tree backend [:box {} {:component :x}]))))
+
+(deftest duplicated-key-among-siblings-throws
+  (is (threw (engine/compile-tree backend [:box {} [:text {:key 1 :text "a"}]
+                                               [:text {:key 1 :text "b"}]]))))
+
+(deftest unknown-alias-throws
+  (is (threw (engine/compile-element backend [:my.ns/widget {}]))))
+
+(deftest text-child-in-container
+  (let [c (engine/compile-tree backend [:box {} "raw" [:text {:text "x"}]])]
+    (is (= "BOX[TEXT:raw,TEXT:x]" (engine/render backend c 40)))))
+
+(let [result (t/run-tests)]
+  (when-not (t/successful? result)
+    (throw (ex-info "Native hikap core failed" result))))

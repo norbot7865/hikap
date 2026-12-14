@@ -1,0 +1,151 @@
+(ns native-hikap-component
+  "The component runtime on the native host: ports test_hikap_component.clj
+   and adds the lifecycle scenarios of kmetia-rfa.4 (render, update, unmount
+   without stale callbacks)."
+  (:require [clojure.test :as t :refer [deftest is]]
+            [kmet.hikap.core :as engine]
+            [kmet.hikap.alias :as alias]
+            [kmet.hikap.native-support :as ts]
+            [kmet.hikap.component :as c]
+            [kmet.reakt.core :as r]))
+
+(defmacro threw [& body]
+  `(try ~@body false
+        (catch cpp/jank.runtime.object_ref e# true)
+        (catch cpp/std.exception e# true)))
+
+(deftest new-store-shape
+  (let [s (c/new-store)]
+    (is (map? @s))
+    (is (contains? @s :locals))
+    (is (contains? @s :cleanups))
+    (is (contains? @s :pass-sites))))
+
+(deftest fetch-local-outside-store-throws
+  (is (threw (c/fetch-local 'site (fn [] 1)))))
+
+(deftest fetch-local-initializes-once
+  (let [s (c/new-store)
+        init (atom 0)]
+    (c/with-store s
+      (c/begin-pass! s)
+      (is (= 1 (c/fetch-local 'x (fn [] (swap! init inc) @init))))
+      (is (= 1 @init)))
+    (c/with-store s
+      (c/begin-pass! s)
+      (is (= 1 (c/fetch-local 'x (fn [] (swap! init inc) @init))))
+      (is (= 1 @init)))))
+
+(deftest fetch-local-different-sites
+  (let [s (c/new-store)]
+    (c/with-store s
+      (c/begin-pass! s)
+      (is (= 10 (c/fetch-local 'a (fn [] 10))))
+      (is (= 20 (c/fetch-local 'b (fn [] 20)))))))
+
+(deftest fetch-local-same-site-twice-in-one-pass-throws
+  (let [s (c/new-store)]
+    (c/with-store s
+      (c/begin-pass! s)
+      (c/fetch-local 'x (fn [] 1))
+      (is (threw (c/fetch-local 'x (fn [] 2)))))))
+
+(deftest register-cleanup-once-per-site
+  (let [s (c/new-store)
+        calls (atom [])]
+    (c/with-store s
+      (c/begin-pass! s)
+      (c/register-cleanup! 'site #(swap! calls conj :a))
+      (c/register-cleanup! 'site #(swap! calls conj :b))
+      (c/register-cleanup! 'other #(swap! calls conj :c)))
+    (c/destroy-store! s)
+    (is (= [:c :a] @calls) "LIFO: last registered first; duplicate site only once")))
+
+(deftest fetch-local-throwing-init-stores-nothing
+  (let [s (c/new-store)
+        init (atom 0)]
+    (c/with-store s
+      (c/begin-pass! s)
+      (is (threw (c/fetch-local 'x (fn [] (swap! init inc) (throw (ex-info "boom" {}))))))
+      (is (= 1 @init)))
+    (c/with-store s
+      (c/begin-pass! s)
+      (is (= 2 (c/fetch-local 'x (fn [] (swap! init inc) @init)))))))
+
+(deftest destroy-store-clears-and-isolates-cleanups
+  (let [s (c/new-store)
+        ok (atom false)]
+    (c/with-store s
+      (c/begin-pass! s)
+      (c/register-cleanup! 'a #(throw (ex-info "boom" {})))
+      (c/register-cleanup! 'b #(reset! ok true)))
+    (c/destroy-store! s)
+    (is @ok "subsequent cleanup still runs")
+    (is (empty? (:cleanups @s)))
+    (is (empty? (:locals @s)))))
+
+(deftest with-let-macro-basic
+  (let [s (c/new-store)
+        init (atom 0)]
+    (c/with-store s
+      (c/begin-pass! s)
+      (let [v (c/with-let [x (do (swap! init inc) @init)]
+                x)]
+        (is (= 1 v))
+        (is (= 1 @init))))))
+
+(deftest with-let-cleanup
+  (let [s (c/new-store)
+        calls (atom [])]
+    (c/with-store s
+      (c/begin-pass! s)
+      (c/with-let [x 1]
+        x
+        (finally (swap! calls conj x))))
+    (is (empty? @calls))
+    (c/destroy-store! s)
+    (is (= [1] @calls))))
+
+(deftest frame-hook-schedules-without-throwing
+  (let [calls (atom 0)]
+    (c/set-frame-hook! #(swap! calls inc))
+    (c/schedule-frame!)
+    (is (= 1 @calls))
+    (c/set-frame-hook! nil)
+    (c/schedule-frame!)
+    (is (= 1 @calls))))
+
+(deftest track-render-caches-while-tracked-value-unchanged
+  (let [comp {:cache-atom (atom nil)}
+        a (atom 1)
+        calls (atom 0)]
+    (is (= 1 (c/track! comp 10 (do (swap! calls inc) @a))))
+    (is (= 1 @calls))
+    (is (= 1 (c/track! comp 10 (do (swap! calls inc) @a))))
+    (is (= 1 @calls) "cache hit does not re-run body")
+    (reset! a 2)
+    (is (= 2 (c/track! comp 10 (do (swap! calls inc) @a))))
+    (is (= 2 @calls))))
+
+(deftest track-render-different-width-rebuilds
+  (let [comp {:cache-atom (atom nil)}
+        a (atom 1)
+        calls (atom 0)]
+    (c/track! comp 10 (do (swap! calls inc) @a))
+    (c/track! comp 20 (do (swap! calls inc) @a))
+    (is (= 2 @calls))))
+
+(deftest invalidate-cache-forces-rebuild
+  (let [comp {:cache-atom (atom nil)}
+        a (atom 1)
+        calls (atom 0)]
+    (c/track! comp 10 (do (swap! calls inc) @a))
+    (c/invalidate-cache comp)
+    (c/track! comp 10 (do (swap! calls inc) @a))
+    (is (= 2 @calls))))
+
+(deftest live-watch-count-number
+  (is (number? (c/live-watch-count))))
+(let [result (t/run-tests)]
+  (when-not (t/successful? result)
+    (throw (ex-info "Native hikap component failed" result))))
