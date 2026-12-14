@@ -36,6 +36,26 @@ Native suites (`jank --module-path src:test:../reakt/src run test/<file>`):
 `native_lifecycle.jank` (render, update and unmount with no stale
 callbacks). `test/kmet/hikap/native_support.jank` is the fake backend.
 
+### Qt backend
+
+`kmet.hikap.qt` (`src/kmet/hikap/qt.jank`) renders hiccup into Qt Widgets
+through [cljn-qt](../../cljn-qt): `[:QLabel {:text ...}]`,
+`[:QPushButton {:on {:clicked f}}]`, `[:QWidget {:layout :vbox} ...]`. hikap's
+keyed diff keeps widgets (typed text survives), patches props with
+cljn-qt's own prop code, destroys removed elements, and `unmount!` releases
+every widget and watch. See `docs/native-ui-backend.md` in the kmetia root for
+why Qt was chosen (Tk is deferred).
+
+```clojure
+(qt/run! (fn []
+           (def m (hqt/mount! (fn [_] [:QLabel {:text (str "n=" (r/tracked-deref n))}])))))
+```
+
+Test offscreen with `test/run_qt.sh` (or `bb native-qt` from the root); it
+needs Qt 6 Widgets, `patchelf` for a Nix jank and the `cljn-qt` sibling. It
+is not part of `bb native`. First backend limit: one mounted tree at a time
+(the frame hook is global).
+
 ## License
 
 Copyright © 2026 — present Marko Kocic <marko@euptera.com>

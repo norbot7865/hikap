@@ -1,0 +1,195 @@
+(ns native-hikap-qt
+  "The hikap Qt backend (kmet.hikap.qt) driving real widgets offscreen:
+   an input changes visible state and closing the application releases
+   everything (kmetia-rfa.6). Needs cljn-qt and Qt 6; run with
+   hikap/test/run_qt.sh."
+  (:require [cljn-qt.core :as qt]
+            [cljn-qt.test :as t]
+            [kmet.hikap.core :as engine]
+            [kmet.hikap.qt :as hqt]
+            [kmet.reakt.core :as r]))
+
+(cpp/raw "#include <jank/runtime/core.hpp>
+#include <jank/runtime/obj/atom.hpp>
+#include <jank/runtime/obj/persistent_hash_map.hpp>
+namespace native_hikap_qt {
+  inline long long watch_count(jank::runtime::object_ref const a) {
+    auto const at{ jank::runtime::try_object<jank::runtime::obj::atom>(a) };
+    auto const locked{ at->watches.rlock() };
+    return static_cast<long long>((*locked)->count());
+  }
+}")
+
+(defonce failures (atom []))
+(defn- check [label ok] (when-not ok (swap! failures conj label)) ok)
+(defn- watches [a] (cpp/native_hikap_qt.watch_count a))
+
+(defn- children-of
+  "Child widget ids of id, excluding its layout object."
+  [id]
+  (filterv #(not= "QVBoxLayout" (:class (qt/info %))) (qt/children id)))
+
+(defn- find-class [root cls]
+  (first (filter #(= (name cls) (:class (qt/info %))) (qt/children root))))
+
+(defn- laid-out
+  "Widget ids in parent's layout, in layout order (qt/children is Qt parent
+   order and still lists widgets whose deleteLater has not run)."
+  [parent]
+  (->> (children-of parent)
+       (map (fn [id] [(cpp/jqt.layout_index parent id) id]))
+       (filter (fn [[i _]] (>= i 0)))
+       (sort-by first)
+       (mapv second)))
+
+(defn- label-ids [win]
+  (filterv #(= "QLabel" (:class (qt/info %))) (laid-out win)))
+
+(defn- labels-in-order [win] (mapv #(qt/get % :text) (label-ids win)))
+
+(defn- scenario []
+  (let [n (atom 0)
+        show-list? (atom true)
+        list-ref (engine/ref)
+        label-ref (engine/ref)
+        live-before (r/live-reaction-count)
+        view (fn [_]
+               [:QWidget {:layout :vbox}
+                [:QLabel {:ref label-ref :text (str "Count: " (r/tracked-deref n))}]
+                [:QPushButton {:text "+1"
+                               :on {:clicked (fn [& _] (swap! n inc))}}]
+                (when (r/tracked-deref show-list?)
+                  [:QListWidget {:ref list-ref
+                                 :items (mapv #(str "item " %) (range (r/tracked-deref n)))}])])
+        m (hqt/mount! view)
+        [win] (hqt/root-ids m)
+        label (hqt/widget-id (engine/deref-ref label-ref))
+        button (find-class win :QPushButton)
+        lst (hqt/widget-id (engine/deref-ref list-ref))]
+    ;; 1. mounted and shown
+    (check "one top-level widget" (= 1 (count (hqt/root-ids m))))
+    (check "label starts at 0" (= "Count: 0" (qt/get label :text)))
+    (check "list widget built" (some? lst))
+    (check "button found" (some? button))
+    (check "n is watched once" (= 1 (watches n)))
+    ;; 2. input changes visible state
+    (dotimes [_ 3] (t/click! button))
+    (t/settle!)
+    (check "n counted three clicks" (= 3 @n))
+    (check "label shows Count: 3" (= "Count: 3" (qt/get label :text)))
+    (check "list shows three items" (= ["item 0" "item 1" "item 2"] (qt/items lst)))
+    (check "the label widget was kept" (= label (hqt/widget-id (engine/deref-ref label-ref))))
+    (check "the list widget was kept" (= lst (hqt/widget-id (engine/deref-ref list-ref))))
+    (check "still three child widgets" (= 3 (count (laid-out win))))
+    ;; 3. toggling a branch removes the list widget and clears its ref
+    (reset! show-list? false)
+    (t/settle!)
+    (check "list ref cleared" (nil? (engine/deref-ref list-ref)))
+    (check "list widget destroyed" (do (t/settle!) (not (qt/alive? lst))))
+    (check "two child widgets left" (= 2 (count (laid-out win))))
+    (reset! show-list? true)
+    (t/settle!)
+    (let [lst2 (hqt/widget-id (engine/deref-ref list-ref))]
+      (check "list rebuilt as a new widget" (and (some? lst2) (not= lst lst2)))
+      (check "rebuilt list shows the current count"
+             (= ["item 0" "item 1" "item 2"] (qt/items lst2))))
+    ;; 4. a click after the rebuild still works (handlers survived)
+    (t/click! button)
+    (t/settle!)
+    (check "label shows Count: 4" (= "Count: 4" (qt/get label :text)))
+    ;; 5. unmount releases everything
+    (let [all (into [win] (qt/children win))]
+      (hqt/unmount! m)
+      (t/settle!)
+      (qt/gui #(cpp/jqt.drain_deletes))
+      (check "every widget destroyed" (every? #(not (qt/alive? %)) all))
+      (check "no dependency watches remain" (and (zero? (watches n)) (zero? (watches show-list?))))
+      (check "no reactions leaked" (= live-before (r/live-reaction-count)))
+      (check "no queued reactions" (zero? (r/queued-count)))
+      (swap! n inc)
+      (r/flush!)
+      (t/settle!)
+      (check "no stale render after unmount" (not-any? qt/alive? all))
+      (hqt/unmount! m))))
+
+(defn- keyed-scenario []
+  (let [order (atom [[:a "A"] [:b "B"] [:c "C"]])
+        m (hqt/mount! (fn [_]
+                        (into [:QWidget {:layout :vbox}]
+                              (map (fn [[k t]] [:QLabel {:key k :text t}]))
+                              (r/tracked-deref order))))
+        [win] (hqt/root-ids m)
+        [ida idb idc] (label-ids win)]
+    (check "keyed labels in order" (= ["A" "B" "C"] (labels-in-order win)))
+    (reset! order [[:c "C"] [:a "A"]])
+    (t/settle!)
+    (check "reorder follows the tree" (= ["C" "A"] (labels-in-order win)))
+    (check "keyed widgets kept by identity, in order" (= [idc ida] (label-ids win)))
+    (check "removed key destroyed" (do (t/settle!) (not (qt/alive? idb))))
+    (hqt/unmount! m)
+    (t/settle!)))
+
+(defn- state-scenario []
+  (let [n (atom 0)
+        edit-ref (engine/ref)
+        m (hqt/mount! (fn [_]
+                        [:QWidget {:layout :vbox}
+                         [:QLabel {:text (str "n=" (r/tracked-deref n))}]
+                         [:QLineEdit {:ref edit-ref}]]))
+        edit (hqt/widget-id (engine/deref-ref edit-ref))]
+    (t/type! edit "typed by the user")
+    (swap! n inc)
+    (t/settle!)
+    (check "the line edit was kept" (= edit (hqt/widget-id (engine/deref-ref edit-ref))))
+    (check "typed text survives a re-render" (= "typed by the user" (qt/get edit :text)))
+    (hqt/unmount! m)
+    (t/settle!)))
+
+(defn- component-scenario []
+  (let [n (atom 1)
+        row (fn [{:keys [i]}] [:QLabel {:text (str "row " i "/" (r/tracked-deref n))}])
+        m (hqt/mount! (fn [_] [:QWidget {:layout :vbox}
+                               [:QLabel {:text "head"}]
+                               [row {:i 1}]
+                               [row {:i 2}]]))
+        [win] (hqt/root-ids m)]
+    (check "nested fn components build widgets" (= 3 (count (laid-out win))))
+    (check "nested bodies render" (= #{"head" "row 1/1" "row 2/1"} (set (labels-in-order win))))
+    (check "each nested body watches" (<= 1 (watches n)))
+    (swap! n inc)
+    (t/settle!)
+    (check "nested components update in place"
+           (= #{"head" "row 1/2" "row 2/2"} (set (labels-in-order win))))
+    (check "no extra widgets after update" (= 3 (count (laid-out win))))
+    (hqt/unmount! m)
+    (t/settle!)
+    (check "nested watches released" (zero? (watches n)))))
+
+(defn- interleaved-scenario []
+  (let [n (atom 0)
+        row (fn [{:keys [t]}] [:QLabel {:text (str t (r/tracked-deref n))}])
+        m (hqt/mount! (fn [_] [:QWidget {:layout :vbox}
+                               [row {:t "a"}]
+                               [:QLabel {:text "b"}]
+                               [row {:t "c"}]
+                               [:QLabel {:text "d"}]]))
+        [win] (hqt/root-ids m)]
+    (check "fn components keep their place among host children"
+           (= ["a0" "b" "c0" "d"] (labels-in-order win)))
+    (swap! n inc)
+    (t/settle!)
+    (check "and after an update" (= ["a1" "b" "c1" "d"] (labels-in-order win)))
+    (hqt/unmount! m)
+    (t/settle!)))
+
+(defn- run-scenario []
+  (try (scenario) (keyed-scenario) (interleaved-scenario) (state-scenario) (component-scenario)
+       (catch cpp/jank.runtime.object_ref e
+         (swap! failures conj (str "threw: " (ex-message e) " " (pr-str (ex-data e)))))))
+
+(defn -main [& _]
+  (qt/run! (fn [] (run-scenario) (qt/stop!)))
+  (if (empty? @failures)
+    (println "hikap qt backend passed")
+    (do (doseq [f @failures] (println "FAIL:" f))
+        (throw (ex-info "hikap qt backend failed" {:failures @failures})))))

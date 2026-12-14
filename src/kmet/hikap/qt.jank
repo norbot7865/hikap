@@ -1,0 +1,225 @@
+(ns kmet.hikap.qt
+  "Qt Widgets backend for the native hikap engine, over cljn-qt (kmetia-rfa.6).
+
+   Hiccup trees name Qt classes — [:QLabel {:text \"hi\"}], [:QPushButton
+   {:text \"+1\" :on {:clicked f}}], [:QWidget {:layout :vbox} ...] — and
+   hikap's keyed diff reconciles them into live widgets: matched elements
+   keep their widget (typed text, focus and selection survive), props patch
+   in place, removed elements are destroyed, and fn components (reactive
+   bodies, with-let state, refs) compose as everywhere else.
+
+   Props, `:on` handlers, `:layout`, `:cell`, `:stretch` and `:items` have
+   exactly cljn-qt.ui's meaning — this backend calls its create!/update-props!
+   — so a tree here and a `cljn-qt.ui/mount!` view differ only in who owns
+   reconciliation. `:key` and `:ref` are hikap's.
+
+   Usage (on the GUI thread, e.g. inside cljn-qt.core/run!):
+
+     (def m (qt/mount! (fn [_] [:QWidget {:layout :vbox}
+                                [:QLabel (str \"n=\" (r/tracked-deref n))]])))
+     ...
+     (qt/unmount! m)      ; destroys every widget, releases every watch
+
+   A component handle is a map {:qt/id id :qt/class cls :qt/parent id
+   :qt/kids (atom [...])} (hikap stamps it with :dsl/meta); `widget-id` reads
+   the id. Layout order follows the tree, fn components included. Limitations:
+     - one mounted tree at a time (the frame hook is global)
+     - every call must run on the GUI thread (`cljn-qt.core/gui`)"
+  (:require [cljn-qt.core :as qt]
+            [cljn-qt.ui :as ui]
+            [kmet.hikap.core :as engine]
+            [kmet.hikap.component :as component]
+            [kmet.reakt.core :as r]))
+
+(def ^:dynamic *parent*
+  "The parent widget id for widgets built by a fn component's render pass
+   (bound by :bind-context; a container's own children use
+   hikap's *construct-context* instead)."
+  0)
+
+(defn qt-comp?
+  "Is X a component handle of this backend?"
+  [x]
+  (and (map? x) (contains? x :qt/id)))
+
+(defn widget-id
+  "The Qt object id behind a host component, or nil."
+  [c]
+  (:qt/id c))
+
+(defn widget-ids
+  "The widget ids C stands for: its own id for a host component, its kids'
+   ids (recursively) for a fn component's wrapper."
+  [c]
+  (cond
+    (qt-comp? c) [(:qt/id c)]
+    (engine/component-fn? c) (into [] (comp (map :c) (mapcat widget-ids)) @(:kids c))
+    :else []))
+
+(defn- parent-id []
+  (or (some-> engine/*construct-context* :parent :qt/id) *parent*))
+
+(defn- make-ctor
+  [cls]
+  (fn [props]
+    (let [parent (parent-id)
+          id (ui/create! {:class cls :props props} parent)]
+      {:qt/id id :qt/class cls :qt/parent parent :qt/kids (atom [])})))
+
+(defn- patch!
+  "Apply changed props to a live widget, keeping it (and its state). False
+   means: rebuild instead."
+  [c prev props]
+  (if (not= (ui/layout-kind (:layout prev)) (ui/layout-kind (:layout props)))
+    false
+    (do (@#'ui/update-props! (:qt/id c) prev props)
+        true)))
+
+(defn- order-children!
+  "Make a box layout's order follow KEPT. layout_insert answers false for a
+   grid (placement there is the :cell prop), so grids are left alone."
+  [container kept]
+  (let [id (:qt/id container)
+        ids (into [] (mapcat widget-ids) kept)]
+    (when (cpp/jqt.has_layout id)
+      (doseq [[i cid] (map-indexed vector ids)
+              :when (not= i (cpp/jqt.layout_index id cid))]
+        (cpp/jqt.layout_insert id cid (cpp/cast cpp/int i) (cpp/cast cpp/int 0))))))
+
+(declare backend)
+
+(defn- container-lens
+  []
+  {:get (fn [c] @(:qt/kids c))
+   :put (fn [c kept]
+          (let [items (mapv :c kept)]
+            (reset! (:qt/kids c) items)
+            ;; fn-component children render under this container so their
+            ;; widgets are created with it as parent
+            (doseq [k items :when (engine/component-fn? k)]
+              (engine/render-component k {:parent (:qt/id c)}))
+            (order-children! c items)))})
+
+(defn- leaf-tag [cls & {:as extra}]
+  (merge {:ctor (make-ctor cls) :apply patch!} extra))
+
+(defn- container-tag [cls]
+  {:ctor (make-ctor cls) :apply patch! :lens (container-lens)})
+
+(def tags
+  "The closed tag table: Qt classes this backend builds. Containers take
+   children; leaves take props."
+  {:QWidget (container-tag :QWidget)
+   :QFrame (container-tag :QFrame)
+   :QGroupBox (container-tag :QGroupBox)
+   :QLabel (leaf-tag :QLabel :primary :text)
+   :QPushButton (leaf-tag :QPushButton :primary :text)
+   :QCheckBox (leaf-tag :QCheckBox :primary :text)
+   :QLineEdit (leaf-tag :QLineEdit)
+   :QListWidget (leaf-tag :QListWidget)
+   :QComboBox (leaf-tag :QComboBox)
+   :QSpinBox (leaf-tag :QSpinBox)
+   :QProgressBar (leaf-tag :QProgressBar)})
+
+(defn- dispose!
+  [c]
+  (cond
+    (engine/component-fn? c) (engine/dispose-component c)
+    (qt-comp? c)
+    (do (doseq [k @(:qt/kids c)] (dispose! k))
+        (reset! (:qt/kids c) [])
+        (let [id (:qt/id c)]
+          (when (qt/alive? id)
+            (when (pos? (:qt/parent c))
+              (cpp/jqt.layout_remove (:qt/parent c) id))
+            (qt/destroy! id))))))
+
+(defn- realize!
+  "Render every fn component under C so its widgets exist and are current.
+   A host container's fn-component kids render with the container as their
+   parent; fn components own their widgets' creation (see bind-context)."
+  [c ctx]
+  (cond
+    (engine/component-fn? c) (engine/render-component c ctx)
+    (qt-comp? c) (doseq [k @(:qt/kids c)]
+                   (realize! k {:parent (:qt/id c)})))
+  nil)
+
+(defn- render-any [c ctx] (realize! c ctx))
+
+(def backend
+  "The hikap backend map for Qt Widgets."
+  {:name :qt
+   :tags tags
+   :text-leaf (fn [text props] ((make-ctor :QLabel) (assoc (or props {}) :text text)))
+   :component? qt-comp?
+   :entry-component nil
+   :dispose! dispose!
+   :render (fn [c ctx] (render-any c ctx))
+   :render-all (fn [cs ctx] (mapv #(render-any % ctx) cs))
+   ;; widgets paint themselves; a pass only has to realise nested fn
+   ;; components, whose own render builds their widgets
+   :render-items (fn [items ctx]
+                   (doseq [it items] (realize! (:c it) ctx))
+                   nil)
+   :bind-context (fn [_c ctx thunk]
+                   (binding [*parent* (or (:parent ctx) 0)]
+                     (thunk)))
+   :did-you-mean nil})
+
+;; ═══════════════════════════════════════════════════════════════════════════
+;; Mounting
+;; ═══════════════════════════════════════════════════════════════════════════
+
+(defn- render! [m]
+  (qt/gui
+   (fn []
+     (when @(:live? m)
+       (engine/render-component (:root m) {:parent 0})
+       (doseq [id (widget-ids (:root m))
+               :when (and (qt/alive? id) (not (contains? @(:shown m) id)))]
+         (swap! (:shown m) conj id)
+         (qt/show! id))))))
+
+(defn mount!
+  "Mount TREE-OR-FN (an element, or a fn of props returning one) as
+   top-level widgets and show them. Reactive dependencies read with
+   kmet.reakt.core/tracked-deref re-render the tree on the next event-loop
+   turn (coalesced). Call on the GUI thread; returns a mount for unmount!."
+  [tree-or-fn]
+  (qt/gui
+   (fn []
+     (let [m {:root (engine/root backend tree-or-fn)
+              :live? (atom true)
+              :shown (atom #{})
+              :queued (atom false)}]
+       (component/set-frame-hook!
+        (fn []
+          (when (compare-and-set! (:queued m) false true)
+            (qt/later! 0 (fn []
+                           (reset! (:queued m) false)
+                           (render! m))))))
+       (render! m)
+       m))))
+
+(defn render-now!
+  "Render M synchronously (what the scheduled frame does)."
+  [m]
+  (render! m))
+
+(defn unmount!
+  "Stop re-rendering, destroy every widget and release every dependency
+   watch. Idempotent."
+  [m]
+  (qt/gui
+   (fn []
+     (when @(:live? m)
+       (reset! (:live? m) false)
+       (component/set-frame-hook! nil)
+       (engine/dispose-component (:root m)))))
+  nil)
+
+(defn root-ids
+  "The top-level widget ids currently mounted."
+  [m]
+  (widget-ids (:root m)))
