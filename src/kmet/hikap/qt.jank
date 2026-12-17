@@ -76,15 +76,15 @@
         true)))
 
 (defn- order-children!
-  "Make a box layout's order follow KEPT. layout_insert answers false for a
+  "Make a layout's or container's order follow KEPT. move-child! answers false for a
    grid (placement there is the :cell prop), so grids are left alone."
   [container kept]
   (let [id (:qt/id container)
         ids (into [] (mapcat widget-ids) kept)]
-    (when (cpp/jqt.has_layout id)
+    (when (ui/places-children? id)
       (doseq [[i cid] (map-indexed vector ids)
-              :when (not= i (cpp/jqt.layout_index id cid))]
-        (cpp/jqt.layout_insert id cid (cpp/cast cpp/int i) (cpp/cast cpp/int 0))))))
+              :when (not= i (ui/child-index id cid))]
+        (ui/move-child! id cid i)))))
 
 (declare backend)
 
@@ -129,10 +129,8 @@
     (do (doseq [k @(:qt/kids c)] (dispose! k))
         (reset! (:qt/kids c) [])
         (let [id (:qt/id c)]
-          (when (qt/alive? id)
-            (when (pos? (:qt/parent c))
-              (cpp/jqt.layout_remove (:qt/parent c) id))
-            (qt/destroy! id))))))
+          ;; Detach and delete in one step (no stray top-levels).
+          (ui/remove-child! (:qt/parent c) id)))))
 
 (defn- realize!
   "Render every fn component under C so its widgets exist and are current.

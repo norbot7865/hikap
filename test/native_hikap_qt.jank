@@ -5,6 +5,7 @@
    hikap/test/run_qt.sh."
   (:require [cljn-qt.core :as qt]
             [cljn-qt.test :as t]
+            [cljn-qt.ui :as ui]
             [kmet.hikap.core :as engine]
             [kmet.hikap.qt :as hqt]
             [kmet.reakt.core :as r]))
@@ -37,7 +38,7 @@ namespace native_hikap_qt {
    order and still lists widgets whose deleteLater has not run)."
   [parent]
   (->> (children-of parent)
-       (map (fn [id] [(cpp/jqt.layout_index parent id) id]))
+       (map (fn [id] [(ui/child-index parent id) id]))
        (filter (fn [[i _]] (>= i 0)))
        (sort-by first)
        (mapv second)))
